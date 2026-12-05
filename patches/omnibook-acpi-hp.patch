@@ -1,0 +1,291 @@
+diff --git a/sys/dev/acpi_support/acpi_hp.c b/sys/dev/acpi_support/acpi_hp.c
+index 5523b8768..8bede3be5 100644
+--- a/sys/dev/acpi_support/acpi_hp.c
++++ b/sys/dev/acpi_support/acpi_hp.c
+@@ -44,6 +44,7 @@
+ #include "opt_acpi.h"
+ #include <sys/param.h>
+ #include <sys/conf.h>
++#include <sys/devctl.h>
+ #include <sys/uio.h>
+ #include <sys/proc.h>
+ #include <sys/kernel.h>
+@@ -55,6 +56,7 @@
+ #include <contrib/dev/acpica/include/acpi.h>
+ #include <contrib/dev/acpica/include/accommon.h>                                
+ #include <dev/acpica/acpivar.h>
++#include <dev/backlight/backlight.h>
+ #include "acpi_wmi_if.h"
+ 
+ #define _COMPONENT	ACPI_OEM
+@@ -139,7 +141,13 @@ struct acpi_hp_inst_seq_pair {
+ 	UINT8	instance;	/* object instance on guid */
+ };
+ 
++#define ACPI_HP_PANEL_BRIGHTNESS_UP	0x86
++#define ACPI_HP_PANEL_BRIGHTNESS_DOWN	0x87
++#define ACPI_HP_PANEL_BRIGHTNESS_STEP	5
++
+ struct acpi_hp_softc {
++	ACPI_HANDLE	panel_gpu;
++	ACPI_HANDLE	panel;
+ 	device_t	dev;
+ 	device_t	wmi_dev;
+ 	int		has_notify;		/* notification GUID found */
+@@ -485,6 +493,89 @@ acpi_hp_probe(device_t dev)
+ 	return (0);
+ }
+ 
++static bool
++acpi_hp_panel_is_enumerated(ACPI_HANDLE gpu, ACPI_HANDLE panel)
++{
++	ACPI_BUFFER buf = { ACPI_ALLOCATE_BUFFER, NULL };
++	ACPI_OBJECT *outputs;
++	UINT32 address, output;
++	bool found;
++	size_t i;
++
++	if (ACPI_FAILURE(acpi_GetInteger(panel, "_ADR", &address)))
++		return (false);
++	if (ACPI_FAILURE(AcpiEvaluateObjectTyped(gpu, "_DOD", NULL, &buf,
++	    ACPI_TYPE_PACKAGE)))
++		return (false);
++
++	outputs = buf.Pointer;
++	found = false;
++	for (i = 0; i < outputs->Package.Count; i++) {
++		if (acpi_PkgInt32(outputs, i, &output) == 0 &&
++		    (output & 0xffff) == (address & 0xffff)) {
++			found = true;
++			break;
++		}
++	}
++	AcpiOsFree(buf.Pointer);
++	return (found);
++}
++
++static void
++acpi_hp_panel_notify(ACPI_HANDLE panel, UINT32 notify, void *context)
++{
++	struct acpi_hp_softc *sc = context;
++	char buf[16];
++	int delta, error, level;
++
++	switch (notify) {
++	case ACPI_HP_PANEL_BRIGHTNESS_UP:
++		delta = ACPI_HP_PANEL_BRIGHTNESS_STEP;
++		break;
++	case ACPI_HP_PANEL_BRIGHTNESS_DOWN:
++		delta = -ACPI_HP_PANEL_BRIGHTNESS_STEP;
++		break;
++	default:
++		return;
++	}
++
++	/* Graphics firmware can populate _DOD after boot. */
++	if (acpi_hp_panel_is_enumerated(sc->panel_gpu, panel))
++		return;
++
++	error = ENXIO;
++	EVENTHANDLER_INVOKE(backlight_brightness_step, "backlight/intel_backlight0",
++	    delta, &level, &error);
++	if (error == 0) {
++		snprintf(buf, sizeof(buf), "notify=%d", level);
++		devctl_notify("ACPI", "Video", "brightness", buf);
++	}
++}
++
++static void
++acpi_hp_attach_panel(struct acpi_hp_softc *sc)
++{
++	ACPI_HANDLE gpu, panel, method;
++
++	/*
++	 * Some HP Intel laptops send video brightness notifications to
++	 * DD1F even when their firmware leaves the panel out of _DOD.
++	 */
++	if (ACPI_FAILURE(AcpiGetHandle(NULL, "\\_SB.PC00.GFX0", &gpu)) ||
++	    ACPI_FAILURE(AcpiGetHandle(gpu, "DD1F", &panel)) ||
++	    ACPI_FAILURE(AcpiGetHandle(panel, "_BCL", &method)) ||
++	    ACPI_FAILURE(AcpiGetHandle(panel, "_BCM", &method)) ||
++	    acpi_hp_panel_is_enumerated(gpu, panel))
++		return;
++
++	sc->panel_gpu = gpu;
++	if (ACPI_SUCCESS(AcpiInstallNotifyHandler(panel, ACPI_DEVICE_NOTIFY,
++	    acpi_hp_panel_notify, sc))) {
++		sc->panel = panel;
++		device_printf(sc->dev, "Intel panel brightness hotkeys enabled\n");
++	}
++}
++
+ static int
+ acpi_hp_attach(device_t dev)
+ {
+@@ -602,6 +693,7 @@ acpi_hp_attach(device_t dev)
+ 	}
+ 	ACPI_SERIAL_END(hp);
+ 
++	acpi_hp_attach_panel(sc);
+ 	return (0);
+ }
+ 
+@@ -615,6 +707,12 @@ acpi_hp_detach(device_t dev)
+ 	if (sc->has_cmi && sc->hpcmi_open_pid != 0)
+ 		return (EBUSY);
+ 
++	if (sc->panel != NULL) {
++		AcpiRemoveNotifyHandler(sc->panel, ACPI_DEVICE_NOTIFY,
++		    acpi_hp_panel_notify);
++		sc->panel = NULL;
++	}
++
+ 	if (sc->has_notify) {
+ 		ACPI_WMI_REMOVE_EVENT_HANDLER(sc->wmi_dev,
+ 		    ACPI_HP_WMI_EVENT_GUID);
+diff --git a/sys/dev/backlight/backlight.c b/sys/dev/backlight/backlight.c
+index 3bd11c3f1..6bd0f02c2 100644
+--- a/sys/dev/backlight/backlight.c
++++ b/sys/dev/backlight/backlight.c
+@@ -47,6 +47,8 @@ static struct unrhdr *backlight_unit;
+ struct backlight_softc {
+ 	struct cdev *cdev;
+ 	struct cdev *alias;
++	eventhandler_tag brightness_handler;
++	struct sx io_lock;
+ 	int unit;
+ 	device_t dev;
+ 	uint32_t cached_brightness;
+@@ -59,10 +61,11 @@ backlight_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
+ 	struct backlight_softc *sc;
+ 	struct backlight_props props;
+ 	struct backlight_info info;
+-	int error;
++	int error = 0;
+ 
+ 	sc = dev->si_drv1;
+ 
++	sx_xlock(&sc->io_lock);
+ 	switch (cmd) {
+ 	case BACKLIGHTGETSTATUS:
+ 		/* Call the driver function so it fills up the props */
+@@ -76,7 +79,7 @@ backlight_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
+ 	case BACKLIGHTUPDATESTATUS:
+ 		bcopy(data, &props, sizeof(struct backlight_props));
+ 		if (props.brightness == sc->cached_brightness)
+-			return (0);
++			break;
+ 		error = BACKLIGHT_UPDATE_STATUS(sc->dev, &props);
+ 		if (error == 0) {
+ 			bcopy(&props, data, sizeof(struct backlight_props));
+@@ -91,6 +94,7 @@ backlight_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
+ 		break;
+ 	}
+ 
++	sx_xunlock(&sc->io_lock);
+ 	return (error);
+ }
+ 
+@@ -100,6 +104,37 @@ static struct cdevsw backlight_cdevsw = {
+ 	.d_name =	"backlight",
+ };
+ 
++static void
++backlight_step(void *arg, const char *alias, int delta, int *level, int *error)
++{
++	struct backlight_softc *sc = arg;
++	struct backlight_props props = { 0 };
++	int next;
++
++	if (sc->alias == NULL || strcmp(devtoname(sc->alias), alias) != 0)
++		return;
++
++	sx_xlock(&sc->io_lock);
++	*error = BACKLIGHT_GET_STATUS(sc->dev, &props);
++	if (*error != 0)
++		goto out;
++	sc->cached_brightness = props.brightness;
++	next = MIN(100, MAX(0, (int)props.brightness + delta));
++	if (next == (int)props.brightness) {
++		*error = EALREADY;
++		goto out;
++	}
++
++	props.brightness = next;
++	*error = BACKLIGHT_UPDATE_STATUS(sc->dev, &props);
++	if (*error == 0) {
++		sc->cached_brightness = props.brightness;
++		*level = props.brightness;
++	}
++out:
++	sx_xunlock(&sc->io_lock);
++}
++
+ struct cdev *
+ backlight_register(const char *name, device_t dev)
+ {
+@@ -113,6 +148,7 @@ backlight_register(const char *name, device_t dev)
+ 	sx_xlock(&backlight_sx);
+ 	sc->unit = alloc_unr(backlight_unit);
+ 	sc->dev = dev;
++	sx_init(&sc->io_lock, "backlight io");
+ 	make_dev_args_init(&args);
+ 	args.mda_flags = MAKEDEV_CHECKNAME | MAKEDEV_WAITOK;
+ 	args.mda_devsw = &backlight_cdevsw;
+@@ -133,11 +169,19 @@ backlight_register(const char *name, device_t dev)
+ 
+ 	sx_xunlock(&backlight_sx);
+ 
++	sx_xlock(&sc->io_lock);
+ 	error = BACKLIGHT_GET_STATUS(sc->dev, &props);
+-	sc->cached_brightness = props.brightness;
++	if (error == 0)
++		sc->cached_brightness = props.brightness;
++	sx_xunlock(&sc->io_lock);
++	sc->brightness_handler = EVENTHANDLER_REGISTER(backlight_brightness_step,
++	    backlight_step, sc, EVENTHANDLER_PRI_ANY);
+ 
+ 	return (sc->cdev);
+ fail:
++	free_unr(backlight_unit, sc->unit);
++	sx_destroy(&sc->io_lock);
++	free(sc, M_BACKLIGHT);
+ 	sx_xunlock(&backlight_sx);
+ 	return (NULL);
+ }
+@@ -148,9 +192,12 @@ backlight_destroy(struct cdev *dev)
+ 	struct backlight_softc *sc;
+ 
+ 	sc = dev->si_drv1;
++	EVENTHANDLER_DEREGISTER(backlight_brightness_step, sc->brightness_handler);
+ 	sx_xlock(&backlight_sx);
+ 	free_unr(backlight_unit, sc->unit);
+ 	destroy_dev(dev);
++	sx_destroy(&sc->io_lock);
++	free(sc, M_BACKLIGHT);
+ 	sx_xunlock(&backlight_sx);
+ 	return (0);
+ }
+diff --git a/sys/dev/backlight/backlight.h b/sys/dev/backlight/backlight.h
+index da880c199..0a5a5bdfb 100644
+--- a/sys/dev/backlight/backlight.h
++++ b/sys/dev/backlight/backlight.h
+@@ -25,7 +25,18 @@
+  * SUCH DAMAGE.
+  */
+ 
++#ifndef _DEV_BACKLIGHT_BACKLIGHT_H_
++#define _DEV_BACKLIGHT_BACKLIGHT_H_
++
+ #include <sys/backlight.h>
++#include <sys/eventhandler.h>
+ 
+ struct cdev *backlight_register(const char *name, device_t dev);
+ int backlight_destroy(struct cdev *dev);
++
++/* Adjust a registered backlight alias by a signed percentage-point step. */
++typedef void (*backlight_brightness_step_fn)(void *, const char *, int, int *,
++    int *);
++EVENTHANDLER_DECLARE(backlight_brightness_step, backlight_brightness_step_fn);
++
++#endif
