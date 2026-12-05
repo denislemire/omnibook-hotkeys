@@ -1,0 +1,5 @@
+.include /usr/local/etc/pulse/default.pa
+
+.nofail
+load-module module-omnibook-mute-leds
+.fail
