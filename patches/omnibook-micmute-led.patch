@@ -1,18 +1,5 @@
---- a/sys/dev/sound/pci/hda/hdaa.h
-+++ b/sys/dev/sound/pci/hda/hdaa.h
-@@ -184,7 +184,12 @@
- 	int		autorecsrc;
- };
- 
-+#include <sys/_task.h>
-+
- struct hdaa_devinfo {
-+	struct cdev *mic_led;
-+	struct task mic_led_task;
-+	u_int mic_led_on;
- 	device_t		dev;
- 	struct mtx		*lock;
- 	nid_t			nid;
+diff --git a/sys/dev/sound/pci/hda/hdaa.c b/sys/dev/sound/pci/hda/hdaa.c
+index 0f81d11..e22518e 100644
 --- a/sys/dev/sound/pci/hda/hdaa.c
 +++ b/sys/dev/sound/pci/hda/hdaa.c
 @@ -40,6 +40,7 @@
@@ -23,10 +10,47 @@
  
  #include <dev/sound/pci/hda/hdac.h>
  #include <dev/sound/pci/hda/hdaa.h>
-@@ -5283,6 +5284,31 @@
- 			hdaa_dump_gpio(devinfo);
- 		);
+@@ -5244,6 +5245,71 @@ hdaa_gpio_commit(struct hdaa_devinfo *devinfo)
  	}
+ }
+ 
++struct hdaa_hp_leds {
++	uint16_t codec;
++	uint32_t subsystem;
++	uint8_t mic_gpio;
++	const char *enable;
++};
++
++static const struct hdaa_hp_leds hdaa_hp_boards[] = {
++	{ 0x0245, 0x103c8e0a, 2, NULL },
++	{ 0x0236, 0x103c8efd, 0, "hw.hdaa.hp_8efd_leds" },
++};
++
++static const struct hdaa_hp_leds *
++hdaa_hp_led_match(struct hdaa_devinfo *di)
++{
++	const struct hdaa_hp_leds *leds;
++	device_t dev = di->dev;
++	int enabled;
++	u_int i;
++
++	if (hda_get_vendor_id(dev) != 0x10ec)
++		return (NULL);
++	for (i = 0; i < nitems(hdaa_hp_boards); i++) {
++		leds = &hdaa_hp_boards[i];
++		if (hda_get_device_id(dev) != leds->codec ||
++		    hda_get_subsystem_id(dev) != leds->subsystem ||
++		    HDA_PARAM_GPIO_COUNT_NUM_GPIO(di->gpio_cap) <= leds->mic_gpio)
++			continue;
++		if (leds->enable != NULL) {
++			enabled = 0;
++			TUNABLE_INT_FETCH(leds->enable, &enabled);
++			if (!enabled)
++				return (NULL);
++		}
++		return (leds);
++	}
++	return (NULL);
 +}
 +
 +/* The LED callback runs under led(4)'s mutex. Defer codec I/O. */
@@ -35,11 +59,12 @@
 +{
 +	struct hdaa_devinfo *di = arg;
 +	uint32_t action;
++	u_int pin = di->hp_leds->mic_gpio;
 +
 +	hdaa_lock(di);
 +	action = atomic_load_acq_int(&di->mic_led_on) ?
-+	    HDAA_GPIO_CLEAR(2) : HDAA_GPIO_SET(2);
-+	di->gpio = (di->gpio & ~HDAA_GPIO_MASK(2)) | action;
++	    HDAA_GPIO_CLEAR(pin) : HDAA_GPIO_SET(pin);
++	di->gpio = (di->gpio & ~HDAA_GPIO_MASK(pin)) | action;
 +	di->newgpio = di->gpio;
 +	hdaa_gpio_commit(di);
 +	hdaa_unlock(di);
@@ -52,17 +77,17 @@
 +
 +	atomic_store_rel_int(&di->mic_led_on, on != 0);
 +	taskqueue_enqueue(taskqueue_thread, &di->mic_led_task);
- }
- 
++}
++
  static void
-@@ -6810,6 +6836,14 @@
+ hdaa_gpo_commit(struct hdaa_devinfo *devinfo)
+ {
+@@ -6748,6 +6814,12 @@ hdaa_attach(device_t dev)
  	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
  	    "init_clear", CTLFLAG_RW,
  	    &devinfo->init_clear, 1,"Clear initial pin widget configuration");
-+	if (hda_get_vendor_id(dev) == 0x10ec &&
-+	    hda_get_device_id(dev) == 0x0245 &&
-+	    hda_get_subsystem_id(dev) == 0x103c8e0a &&
-+	    HDA_PARAM_GPIO_COUNT_NUM_GPIO(devinfo->gpio_cap) >= 3) {
++	devinfo->hp_leds = hdaa_hp_led_match(devinfo);
++	if (devinfo->hp_leds != NULL) {
 +		TASK_INIT(&devinfo->mic_led_task, 0, hdaa_mic_led_apply, devinfo);
 +		devinfo->mic_led = led_create_state(hdaa_mic_led_set, devinfo,
 +		    "omnibook-micmute", 0);
@@ -70,15 +95,33 @@
  	bus_attach_children(dev);
  	return (0);
  }
-@@ -6822,6 +6856,11 @@
- 
+@@ -6761,6 +6833,11 @@ hdaa_detach(device_t dev)
  	if ((error = bus_generic_detach(dev)) != 0)
  		return (error);
-+
+ 
 +	if (devinfo->mic_led != NULL) {
 +		led_destroy(devinfo->mic_led);
 +		taskqueue_drain(taskqueue_thread, &devinfo->mic_led_task);
 +	}
- 
++
  	hdaa_lock(devinfo);
  	hdaa_unconfigure(dev);
+ 	devinfo->poll_ival = 0;
+diff --git a/sys/dev/sound/pci/hda/hdaa.h b/sys/dev/sound/pci/hda/hdaa.h
+index 9d6501f..b1dd876 100644
+--- a/sys/dev/sound/pci/hda/hdaa.h
++++ b/sys/dev/sound/pci/hda/hdaa.h
+@@ -184,7 +184,13 @@ struct hdaa_pcm_devinfo {
+ 	int		autorecsrc;
+ };
+ 
++#include <sys/_task.h>
++
+ struct hdaa_devinfo {
++	const struct hdaa_hp_leds *hp_leds;
++	struct cdev *mic_led;
++	struct task mic_led_task;
++	u_int mic_led_on;
+ 	device_t		dev;
+ 	struct mtx		*lock;
+ 	nid_t			nid;

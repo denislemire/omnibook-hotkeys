@@ -1,6 +1,10 @@
 # HP OmniBook hotkeys for FreeBSD
 
-Hardware-tested patches for the HP OmniBook 5 16-ba1xxx (SKU `B8MX7UA#ABL`) on FreeBSD 15.2-STABLE.
+The HP OmniBook 5 16-ba1xxx and HP Laptop 15-fd0118ca share a microphone
+key scan code. Their Realtek codecs drive the mute indicators differently.
+See the [board table and test results](docs/omnibook-microphone-mute.md)
+before enabling the HP 15 LEDs. Display and keyboard illumination features
+below describe the OmniBook.
 
 | Control | What it does | Implementation |
 | --- | --- | --- |
@@ -13,25 +17,41 @@ Hardware-tested patches for the HP OmniBook 5 16-ba1xxx (SKU `B8MX7UA#ABL`) on F
 
 ## Building and testing
 
-Check the model with `kenv smbios.system.sku`. From the root of this repository, apply the patches in order to a clean kernel source worktree. The speaker LED patch extends the microphone LED driver.
+Check `kenv smbios.system.maker` and `kenv smbios.planar.product`.
+The mute key mapping requires HP board `8E0A` or `8EFD`. The LED patches
+also check the codec and audio subsystem. On **8EFD only**, add
+`hw.hdaa.hp_8efd_leds="1"` to `/boot/loader.conf.local` to opt in to
+both indicators. The key works independently of that setting.
+
+From this repository, use a clean FreeBSD source tree. The test runs on
+temporary copies. The following commands then apply the three mute
+patches in order. Rebuild the kernel and matching modules including
+`snd_hda`, retain a bootable fallback and reboot.
 
 ```sh
-src=/path/to/freebsd-src
-for patch in omnibook-acpi-hp omnibook-micmute-key omnibook-micmute-led omnibook-speaker-led; do
-    git -C "$src" apply "$PWD/patches/$patch.patch" || break
-done
+(
+    set -eu
+    src=/path/to/freebsd-src
+    ./tests/check-mute.sh "$src"
+    for patch in omnibook-micmute-key omnibook-micmute-led omnibook-speaker-led; do
+        git -C "$src" apply "$PWD/patches/$patch.patch"
+    done
+)
 ```
-
-Build the kernel and its matching modules, including `acpi_hp`, `acpi_video`,
-and `snd_hda`. Load `acpi_hp` on boot with `acpi_hp_load="YES"` in
-`/boot/loader.conf.local`. If the original brightness service is enabled, stop
-and disable it before testing the native handler.
 
 Build and install the [PulseAudio LED module](tools/omnibook-pulseaudio-leds/)
 to synchronize both audio indicators. The [audio setup guide](docs/omnibook-microphone-mute.md)
 covers device permissions and verification.
 
 ## Display brightness
+
+For the separate brightness feature, apply
+`git -C "$src" apply "$PWD/patches/omnibook-acpi-hp.patch"` before
+building, with `src` set to the kernel source path. This patch applies
+to releng/15.2 at `188a89823921`. It needs a separate port to CURRENT
+at `0c3352bd9b54`. Build matching `acpi_hp` and `acpi_video` modules.
+Set `acpi_hp_load="YES"` in `/boot/loader.conf.local` and disable the
+old brightness service before testing the native handler.
 
 The firmware sends ACPI notifications `0x86` (brighter) and `0x87` (dimmer)
 to the Intel panel object `\_SB.PC00.GFX0.DD1F`. The `acpi_hp` driver handles

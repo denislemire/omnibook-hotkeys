@@ -1,5 +1,5 @@
 diff --git a/sys/dev/atkbdc/atkbd.c b/sys/dev/atkbdc/atkbd.c
-index e046b5980..8561de8e0 100644
+index e046b59..1833a85 100644
 --- a/sys/dev/atkbdc/atkbd.c
 +++ b/sys/dev/atkbdc/atkbd.c
 @@ -69,6 +69,7 @@ typedef struct atkbd_state {
@@ -10,16 +10,18 @@ index e046b5980..8561de8e0 100644
  #endif
  } atkbd_state_t;
  
-@@ -471,6 +472,16 @@ atkbd_init(int unit, keyboard_t **kbdp, void *arg, int flags)
+@@ -471,6 +472,18 @@ atkbd_init(int unit, keyboard_t **kbdp, void *arg, int flags)
  #ifdef EVDEV_SUPPORT
  		/* register as evdev provider on first init */
  		if (state->ks_evdev == NULL) {
 +			char *board = kern_getenv("smbios.planar.product");
 +			char *maker = kern_getenv("smbios.system.maker");
 +
-+			/* The scan-code quirk is known on HP system board 8E0A. */
++			/* Only these HP boards have confirmed E0 02 / E0 82. */
 +			state->ks_hp_micmute = board != NULL && maker != NULL &&
-+			    strcmp(board, "8E0A") == 0 && strcmp(maker, "HP") == 0;
++			    strcmp(maker, "HP") == 0 &&
++			    (strcmp(board, "8E0A") == 0 ||
++			    strcmp(board, "8EFD") == 0);
 +			if (maker != NULL)
 +				freeenv(maker);
 +			if (board != NULL)
@@ -27,7 +29,7 @@ index e046b5980..8561de8e0 100644
  			snprintf(phys_loc, sizeof(phys_loc), "atkbd%d", unit);
  			evdev = evdev_alloc();
  			evdev_set_name(evdev, "AT keyboard");
-@@ -483,6 +494,8 @@ atkbd_init(int unit, keyboard_t **kbdp, void *arg, int flags)
+@@ -483,6 +496,8 @@ atkbd_init(int unit, keyboard_t **kbdp, void *arg, int flags)
  			evdev_support_event(evdev, EV_LED);
  			evdev_support_event(evdev, EV_REP);
  			evdev_support_all_known_keys(evdev);
@@ -36,13 +38,13 @@ index e046b5980..8561de8e0 100644
  			evdev_support_led(evdev, LED_NUML);
  			evdev_support_led(evdev, LED_CAPSL);
  			evdev_support_led(evdev, LED_SCROLLL);
-@@ -692,8 +705,14 @@ atkbd_read_char(keyboard_t *kbd, int wait)
+@@ -692,8 +707,14 @@ next_code:
  			evdev_sync(state->ks_evdev);
  		}
  
 -		keycode = evdev_scancode2key(&state->ks_evdev_state,
 -		    scancode);
-+		/* HP OmniBook 5 sends E0 02 / E0 82 for microphone mute. */
++		/* These HP keyboards send E0 02 / E0 82 for microphone mute. */
 +		if (state->ks_hp_micmute && state->ks_evdev_state == 0xe0 &&
 +		    (scancode & 0x7f) == 0x02) {
 +			state->ks_evdev_state = 0;
