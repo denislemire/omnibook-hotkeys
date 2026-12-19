@@ -1,0 +1,121 @@
+--- a/sys/dev/acpi_support/acpi_hp.c
++++ b/sys/dev/acpi_support/acpi_hp.c
+@@ -43,7 +43,9 @@
+
+ #include "opt_acpi.h"
++#include "opt_evdev.h"
+ #include <sys/param.h>
+ #include <sys/conf.h>
+ #include <sys/devctl.h>
++#include <sys/endian.h>
+ #include <sys/uio.h>
+ #include <sys/proc.h>
+@@ -58,4 +60,8 @@
+ #include <dev/acpica/acpivar.h>
+ #include <dev/backlight/backlight.h>
++#ifdef EVDEV_SUPPORT
++#include <dev/evdev/input.h>
++#include <dev/evdev/evdev.h>
++#endif
+ #include "acpi_wmi_if.h"
+
+@@ -111,4 +117,6 @@
+ #define HP_MASK_WLAN_ENABLED			0x200
+
++#define ACPI_HP_EVENT_HOTKEY			0x1d
++#define ACPI_HP_KEY_PROG2		0x21a8
+ #define ACPI_HP_EVENT_DOCK			0x01
+ #define ACPI_HP_EVENT_PARK_HDD			0x02
+@@ -147,4 +155,7 @@
+
+ struct acpi_hp_softc {
++#ifdef EVDEV_SUPPORT
++	struct evdev_dev *evdev;
++#endif
+ 	ACPI_HANDLE	panel_gpu;
+ 	ACPI_HANDLE	panel;
+@@ -359,3 +370,6 @@
+ MODULE_DEPEND(acpi_hp, acpi_wmi, 1, 1, 1);
+ MODULE_DEPEND(acpi_hp, acpi, 1, 1, 1);
++#ifdef EVDEV_SUPPORT
++MODULE_DEPEND(acpi_hp, evdev, 1, 1, 1);
++#endif
+
+@@ -614,8 +628,26 @@
+ 		device_printf(dev,
+ 		    "HP event GUID detected, installing event handler\n");
++#ifdef EVDEV_SUPPORT
++		sc->evdev = evdev_alloc();
++		evdev_set_name(sc->evdev, "HP WMI hotkeys");
++		evdev_set_phys(sc->evdev, device_get_nameunit(dev));
++		evdev_set_id(sc->evdev, BUS_HOST, 0, 0, 1);
++		evdev_support_event(sc->evdev, EV_SYN);
++		evdev_support_event(sc->evdev, EV_KEY);
++		evdev_support_key(sc->evdev, KEY_PROG2);
++		if (evdev_register(sc->evdev) != 0) {
++			device_printf(dev, "Cannot register HP hotkeys\n");
++			evdev_free(sc->evdev);
++			sc->evdev = NULL;
++		}
++#endif
+ 		if (ACPI_WMI_INSTALL_EVENT_HANDLER(sc->wmi_dev,
+ 		    ACPI_HP_WMI_EVENT_GUID, acpi_hp_notify, dev)) {
+ 			device_printf(dev,
+ 			    "Could not install notification handler!\n");
++#ifdef EVDEV_SUPPORT
++			evdev_free(sc->evdev);
++			sc->evdev = NULL;
++#endif
+ 		}
+ 		else {
+@@ -719,4 +751,8 @@
+ 	}
+
++#ifdef EVDEV_SUPPORT
++	evdev_free(sc->evdev);
++#endif
++
+ 	if (sc->has_cmi) {
+ 		if (sc->hpcmi_bufptr != -1) {
+@@ -962,8 +998,28 @@
+ 	ACPI_BUFFER response = { ACPI_ALLOCATE_BUFFER, NULL };
+ 	ACPI_OBJECT *obj;
+-	ACPI_WMI_GET_EVENT_DATA(sc->wmi_dev, notify, &response);
++	ACPI_STATUS status;
++
++	status = ACPI_WMI_GET_EVENT_DATA(sc->wmi_dev, notify, &response);
+ 	obj = (ACPI_OBJECT*) response.Pointer;
+-	if (obj && obj->Type == ACPI_TYPE_BUFFER && obj->Buffer.Length == 8) {
+-		switch (*((UINT8 *) obj->Buffer.Pointer)) {
++	if (ACPI_SUCCESS(status) && obj != NULL &&
++	    obj->Type == ACPI_TYPE_BUFFER && obj->Buffer.Length == 8 &&
++	    obj->Buffer.Pointer != NULL) {
++		switch (obj->Buffer.Pointer[0]) {
++#ifdef EVDEV_SUPPORT
++		case ACPI_HP_EVENT_HOTKEY:
++			/* _Q2C sends one event. The upper word holds flags. */
++			if (sc->evdev != NULL &&
++			    le32dec(obj->Buffer.Pointer) == ACPI_HP_EVENT_HOTKEY &&
++			    le16dec(obj->Buffer.Pointer + 4) ==
++			    ACPI_HP_KEY_PROG2) {
++				ACPI_SERIAL_BEGIN(hp);
++				evdev_push_key(sc->evdev, KEY_PROG2, 1);
++				evdev_sync(sc->evdev);
++				evdev_push_key(sc->evdev, KEY_PROG2, 0);
++				evdev_sync(sc->evdev);
++				ACPI_SERIAL_END(hp);
++			}
++			break;
++#endif
+ 		case ACPI_HP_EVENT_WIRELESS:
+ 			acpi_hp_evaluate_auto_on_off(sc);
+--- a/sys/modules/acpi/acpi_hp/Makefile
++++ b/sys/modules/acpi/acpi_hp/Makefile
+@@ -2,6 +2,6 @@
+
+ KMOD=	acpi_hp
+ CFLAGS+=-I${SRCTOP}/sys/dev/acpi_support
+-SRCS=	acpi_hp.c opt_acpi.h acpi_if.h acpi_wmi_if.h device_if.h bus_if.h
++SRCS=	acpi_hp.c opt_acpi.h opt_evdev.h opt_kbd.h acpi_if.h acpi_wmi_if.h device_if.h bus_if.h
+
+ .include <bsd.kmod.mk>

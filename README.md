@@ -1,9 +1,11 @@
 # HP OmniBook hotkeys for FreeBSD
 
-Hardware-tested patches for the HP OmniBook 5 16-ba1xxx (SKU `B8MX7UA#ABL`) on FreeBSD 15.2-STABLE.
+FreeBSD hotkey support for the HP OmniBook 5 16-ba1xxx (SKU `B8MX7UA#ABL`).
+The build sequence below targets 15.2-STABLE. The [programmable key guide](docs/programmable-key.md) also covers 16-CURRENT.
 
 | Control | What it does | Implementation |
 | --- | --- | --- |
+| Programmable F12 | Sends `KEY_PROG2` for a configurable shortcut. The optional GNOME binding opens Console. Fn + F12 keeps ordinary F12. | [Driver patches and GNOME setup](docs/programmable-key.md) |
 | Display brightness | Raises or lowers the internal Intel panel by five percentage points per press, including outside GNOME. | [HP ACPI and backlight patch](patches/omnibook-acpi-hp.patch) |
 | GNOME display brightness | Quick Settings controls the panel and follows hardware-key changes. | [Mutter and Shell patches and build instructions](docs/gnome-brightness.md) |
 | Microphone mute | Sends `KEY_MICMUTE` so GNOME can toggle capture. | [AT keyboard patch](patches/omnibook-micmute-key.patch) |
@@ -17,7 +19,7 @@ Check the model with `kenv smbios.system.sku`. From the root of this repository,
 
 ```sh
 src=/path/to/freebsd-src
-for patch in omnibook-acpi-hp omnibook-micmute-key omnibook-micmute-led omnibook-speaker-led; do
+for patch in omnibook-acpi-hp omnibook-prog2 omnibook-micmute-key omnibook-micmute-led omnibook-speaker-led; do
     git -C "$src" apply "$PWD/patches/$patch.patch" || break
 done
 ```
